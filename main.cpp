@@ -337,12 +337,31 @@ static void expand_div_bit(Test* out, ConstArrayRef<u32> tests, u32* pdividend, 
 	*pdivisor = divisor;
 }
 
+static void expand_raw(UnaryTest* out, ConstArrayRef<u32> tests, u32* pval) {
+	for (u32 test : tests) {
+		*out++ = { (*pval)++, test };
+	}
+}
+
 enum class Mode {
 	Add,
 	Mul,
 	Div,
 	DivBit,
 	Sqrt,
+	RawSqrt,
+};
+
+static constexpr struct {
+	Mode mode;
+	const char* name;
+} modes[] = {
+	{Mode::Add,     "add"},
+	{Mode::Mul,     "mul"},
+	{Mode::Div,     "div"},
+	{Mode::DivBit,  "divbit"},
+	{Mode::Sqrt,    "sqrt"},
+	{Mode::RawSqrt, "rawsqrt"},
 };
 
 static constexpr size_t getTestSize(Mode mode) {
@@ -355,22 +374,35 @@ static constexpr size_t getTestSize(Mode mode) {
 			return sizeof(uint32_t);
 		case Mode::Sqrt:
 			return sizeof(UnaryTest);
+		case Mode::RawSqrt:
+			return sizeof(uint32_t);
 	}
 }
 
-static bool parseDivisor(u32* out, const char* str) {
+/// Raw data is just result values with no inputs, input value is incremented for each successive value.
+static constexpr bool isRawInput(Mode mode) {
+	switch (mode) {
+		case Mode::RawSqrt:
+			return true;
+
+		case Mode::Add:
+		case Mode::Mul:
+		case Mode::Div:
+		case Mode::DivBit:
+		case Mode::Sqrt:
+			return false;
+	}
+}
+
+static bool parseStart(u32* out, const char* str) {
 	char* end;
 	unsigned long res = strtoul(str, &end, 16);
 	if (end == str) {
 		fprintf(stderr, "%s is not a hex number\n", str);
 		return false;
 	}
-	if (res < 0x800000) {
-		fprintf(stderr, "Divisor %lx is too small (must be at least 0x800000)\n", res);
-		return false;
-	}
-	if (res > 0xffffff) {
-		fprintf(stderr, "Divisor %lx is too large (must be at most 0xffffff)\n", res);
+	if (res > UINT32_MAX) {
+		fprintf(stderr, "%lx is too large (must fit into a u32)\n", res);
 		return false;
 	}
 	*out = static_cast<u32>(res);
@@ -393,10 +425,20 @@ static bool parseDivisorFromFilename(u32* out, const char* str) {
 	while (end > str) {
 		--end;
 		if (ishex(*end)) {
-			if (++numhex == 6 && parseDivisor(out, end))
+			if (++numhex == 6 && parseStart(out, end))
 				return true;
 		} else {
 			numhex = 0;
+		}
+	}
+	return false;
+}
+
+bool parseMode(Mode* mode, const char* str) {
+	for (auto& entry : modes) {
+		if (0 == strcasecmp(str, entry.name)) {
+			*mode = entry.mode;
+			return true;
 		}
 	}
 	return false;
@@ -420,31 +462,26 @@ int main(int argc, const char * argv[]) {
 			return EXIT_FAILURE;
 		}
 		Mode mode;
-		if (0 == strcasecmp(argv[1], "add")) {
-			mode = Mode::Add;
-		} else if (0 == strcasecmp(argv[1], "mul")) {
-			mode = Mode::Mul;
-		} else if (0 == strcasecmp(argv[1], "div")) {
-			mode = Mode::Div;
-		} else if (0 == strcasecmp(argv[1], "divbit")) {
-			mode = Mode::DivBit;
-		} else if (0 == strcasecmp(argv[1], "sqrt")) {
-			mode = Mode::Sqrt;
-		} else {
+		if (!parseMode(&mode, argv[1])) {
 			fprintf(stderr, "Unrecognized test mode %s\n", argv[1]);
+			fprintf(stderr, "Supported modes:\n");
+			for (const auto& mode : modes)
+				fprintf(stderr, "\t%s\n", mode.name);
 			return EXIT_FAILURE;
 		}
 
 		constexpr size_t maxtests = 65536;
 		void* buffer = malloc(getTestSize(mode) * maxtests);
-		Test* expand = nullptr;
+		void* expand = nullptr;
 		if (mode == Mode::DivBit) {
 			expand = static_cast<Test*>(malloc(sizeof(Test) * maxtests * 32));
+		} else if (isRawInput(mode)) {
+			expand = static_cast<Test*>(malloc(sizeof(UnaryTest) * maxtests));
 		}
 		u64 total = 0;
 		bool startOverride = false;
 		u32 dividend = 0x800000;
-		u32 divisor = 0x800000;
+		u32 start = isRawInput(mode) ? 0 : 0x800000;
 		for (int i = 2; i < argc; i++) {
 			bool useStdin = 0 == strcmp(argv[i], "-");
 
@@ -474,8 +511,8 @@ int main(int argc, const char * argv[]) {
 				continue;
 			}
 
-			if (mode == Mode::DivBit && i + 1 < argc && 0 == strcasecmp(argv[i], "--start")) {
-				if (parseDivisor(&divisor, argv[i + 1])) {
+			if (i + 1 < argc && 0 == strcasecmp(argv[i], "--start")) {
+				if (parseStart(&start, argv[i + 1])) {
 					i += 1;
 					dividend = 0x800000;
 					startOverride = true;
@@ -483,7 +520,7 @@ int main(int argc, const char * argv[]) {
 				}
 			}
 			if (mode == Mode::DivBit && !startOverride) {
-				if (parseDivisorFromFilename(&divisor, argv[i]))
+				if (parseDivisorFromFilename(&start, argv[i]))
 					dividend = 0x800000;
 			}
 
@@ -499,6 +536,11 @@ int main(int argc, const char * argv[]) {
 				total += ntests;
 				TestList tests = TestList(static_cast<Test*>(buffer), ntests);
 				UnaryTestList unaryTests = UnaryTestList(static_cast<UnaryTest*>(buffer), ntests);
+				UnaryTestList unaryRawTests = {nullptr, 0};
+				if (isRawInput(mode)) {
+					expand_raw(static_cast<UnaryTest*>(expand), ConstArrayRef<u32>(static_cast<u32*>(buffer), ntests), &start);
+					unaryRawTests = UnaryTestList(static_cast<UnaryTest*>(expand), ntests);
+				}
 				switch (mode) {
 					case Mode::Add:
 						ok &= test_add(tests, false);
@@ -511,11 +553,14 @@ int main(int argc, const char * argv[]) {
 						ok &= test_div(tests, false);
 						break;
 					case Mode::DivBit:
-						expand_div_bit(expand, ConstArrayRef<u32>(static_cast<u32*>(buffer), ntests), &dividend, &divisor);
-						ok &= test_div(TestList(expand, ntests * 32), false);
+						expand_div_bit(static_cast<Test*>(expand), ConstArrayRef<u32>(static_cast<u32*>(buffer), ntests), &dividend, &start);
+						ok &= test_div(TestList(static_cast<Test*>(expand), ntests * 32), false);
 						break;
 					case Mode::Sqrt:
 						ok &= test_sqrt(unaryTests, false);
+						break;
+					case Mode::RawSqrt:
+						ok &= test_sqrt(unaryRawTests, false);
 						break;
 				}
 			}
