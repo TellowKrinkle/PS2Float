@@ -20,6 +20,19 @@ static bool test_avx2;
 static bool test_avx512f;
 static bool test_avx512vbmi;
 
+static constexpr struct {
+	bool* enable;
+	const char* name;
+} toggles[] = {
+	{ &test_c,          "C"      },
+	{ &test_asm,        "ASM"    },
+	{ &test_sse4,       "SSE4"   },
+	{ &test_avx,        "AVX"    },
+	{ &test_avx2,       "AVX2"   },
+	{ &test_avx512f,    "AVX512" },
+	{ &test_avx512vbmi, "AVX512" },
+};
+
 struct Test {
 	u32 a;
 	u32 b;
@@ -435,24 +448,29 @@ int main(int argc, const char * argv[]) {
 		for (int i = 2; i < argc; i++) {
 			bool useStdin = 0 == strcmp(argv[i], "-");
 
-			if (0 == strcasecmp(argv[i], "--no-c")) {
-				test_c = false;
+			if (0 == strncasecmp(argv[i], "--no-", 5)) {
+				bool found = false;
+				for (const auto& toggle : toggles) {
+					if (0 == strcasecmp(argv[i] + 5, toggle.name)) {
+						*toggle.enable = false;
+						found = true;
+					}
+				}
+				if (!found)
+					fprintf(stderr, "Unrecognized option %s\n", argv[i]);
 				continue;
-			} else if (0 == strcasecmp(argv[i], "--no-asm")) {
-				test_asm = false;
-				continue;
-			} else if (0 == strcasecmp(argv[i], "--no-sse4")) {
-				test_sse4 = false;
-				continue;
-			} else if (0 == strcasecmp(argv[i], "--no-avx")) {
-				test_avx = false;
-				continue;
-			} else if (0 == strcasecmp(argv[i], "--no-avx2")) {
-				test_avx2 = false;
-				continue;
-			} else if (0 == strcasecmp(argv[i], "--no-avx512")) {
-				test_avx512f = false;
-				test_avx512vbmi = false;
+			}
+			if (0 == strncasecmp(argv[i], "--only-", 7)) {
+				bool found = false;
+				for (const auto& toggle : toggles) {
+					if (0 == strcasecmp(argv[i] + 7, toggle.name)) {
+						found = true;
+					} else {
+						*toggle.enable = false;
+					}
+				}
+				if (!found)
+					fprintf(stderr, "Unrecognized option %s\n", argv[i]);
 				continue;
 			}
 
