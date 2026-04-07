@@ -333,6 +333,172 @@ GNAME(ps2div_one_avx):
 	cmovl eax, ecx
 	jmp   1b
 
+// Prepares the test variable for quotient select
+// c0 and s0 are the carry and sum from the previous iteration
+// c1 and s1 are the carry and sum from the current iteration
+// qnz is a mask indicating if the previous quotient bit was nonzero
+// km is a register containing 0xff000000
+// The result is placed in c0, and s0 is destroyed.
+.macro QSEL1_AVX512 c1, s1, c0, s0, qp, qn, km, t0
+	vpor       \t0, \qp, \qn
+	vpternlogd \s0, \s1, \t0, 0xd8 // s0 = qp | qn ? s1 : s0
+	vpternlogd \c0, \c1, \t0, 0xd8 // c0 = qp | qn ? c1 : c0
+	vpternlogd \c0, \s0, \km, 0xf4 // c0 |= s0 & ~km
+	vpand      \s0, \km, \s0
+	vpaddd     \c0, \c0, \s0
+.endm
+
+// Calculates the next quotient bit and the associated dividend adjustment
+// c0 is the previous iteration's carry, which will have the negation bit added to it
+// bp is the mantissa of the divisor
+// qp returns whether the next quotient bit is positive
+// qn returns whether the next quotient bit is negative
+// t0 is a temporary register
+// kp is a register containing 0x007fffff (positive compare value)
+// kn is a register containing 0xff000000 (negative compare value)
+// c1 should contain the output of a previous QSEL1
+// s1 will be filled with the dividend adjustment value
+.macro QSEL2_AVX512 c1, s1, c0, bp, kp, kn, qp, qn
+	vpcmpgtd   \qp, \c1, \kp       // t0 = quotientBit == 1
+	vpcmpgtd   \qn, \kn, \c1       // qv = quotiontBit == -1
+	vmovdqa    \s1, \bp
+	vpternlogd \s1, \qp, \qn, 0x2C // s1 = add
+	vpsubd     \c0, \c0, \qp       // c0 += quotientBit == 1
+.endm
+
+// Update quotient to add next bit
+// qv is the variable containing the quotient
+// qp is ~0 if the next quotient bit is positive, otherwise 0
+// qp is ~0 if the next quotient bit is negative, otherwise 0
+.macro NEXTQ_AVX512 qv, qp, qn
+	vpsubd \qp, \qn, \qp
+	vpaddd \qv, \qv, \qv
+	vpaddd \qv, \qv, \qp
+.endm
+
+// Calculate a carry-save addition
+// c0 and s0 are the incoming carry and sum
+// c1 and s1 are the outgoing carry and sum
+// t0 is a temporary register
+// The third value for the CSA should be placed in s1
+.macro CSA_AVX512 c1, s1, c0, s0
+	vmovdqa    \c1, \c0
+	vpternlogd \c1, \s0, \s1, 0xe8
+	vpternlogd \s1, \s0, \c0, 0x96
+	vpaddd     \c1, \c1, \c1
+.endm
+
+.balign 16
+.globl GNAME(ps2div_one_avx512)
+GNAME(ps2div_one_avx512):
+	vpbroadcastd xmm7, [rip + mask_mantissa]
+	vpbroadcastd xmm2, [rip + const_exp_1]
+	vmovd        ecx, xmm0
+	vmovd        edx, xmm1
+	vpternlogd   xmm0, xmm7, xmm2, 0xea
+	vpternlogd   xmm1, xmm7, xmm2, 0xea
+	vpslld       xmm0, xmm0, 2
+	vpslld       xmm9, xmm1, 2
+	vpbroadcastd xmm8, [rip + mask_ff000000]
+
+	// CSA_AVX512
+	vpbroadcastd xmm3, [rip + const_1]
+	vmovdqa      xmm2, xmm3
+	vpternlogd   xmm3, xmm0, xmm9, 0xd4
+	vpternlogd   xmm2, xmm0, xmm9, 0x69
+	vpaddd       xmm3, xmm3, xmm3
+
+	// QSEL1_AVX
+	vmovdqa      xmm1, xmm3
+	vpternlogd   xmm1, xmm2, xmm8, 0xf4
+	vpand        xmm0, xmm8, xmm2
+	vpaddd       xmm1, xmm1, xmm0
+
+	vpaddd       xmm2, xmm2, xmm2 // current.sum <<= 1
+	vpaddd       xmm3, xmm3, xmm3 // current.carry <<= 1
+
+	// QSEL2_AVX512, known output 0 or 1
+	vpcmpgtd     xmm5, xmm1, xmm7 // xmm5 = -quotientBit
+	vpsubd       xmm3, xmm3, xmm5 // xmm3 += quotientBit == 1
+	vpandn       xmm0, xmm9, xmm5 // xmm0 = add
+
+	CSA_AVX512   c1=xmm1, s1=xmm0, c0=xmm3, s0=xmm2
+
+	// QSEL1_AVX512
+	vpternlogd xmm2, xmm0, xmm5, 0xd8 // xmm2 = xmm5 ? xmm0 : xmm2
+	vpternlogd xmm3, xmm1, xmm5, 0xd8 // xmm3 = xmm5 ? xmm1 : xmm3
+	vpternlogd xmm3, xmm2, xmm8, 0xf4 // xmm3 |= xmm2 & ~xmm8
+	vpand      xmm2, xmm8, xmm2
+	vpaddd     xmm3, xmm3, xmm2
+
+	vpbroadcastd xmm6, [rip + const_2]
+	vpsubd       xmm6, xmm6, xmm5 // quotient = (1 << 1) + quotientBit
+	mov          esi, 11
+0:
+	vpaddd       xmm0, xmm0, xmm0 // current.sum <<= 1
+	vpaddd       xmm1, xmm1, xmm1 // current.carry <<= 1
+	QSEL2_AVX512 c1=xmm3, s1=xmm2, c0=xmm1, bp=xmm9, kp=xmm7, kn=xmm8, qp=xmm4, qn=xmm5
+	CSA_AVX512   c1=xmm3, s1=xmm2, c0=xmm1, s0=xmm0
+	QSEL1_AVX512 c1=xmm3, s1=xmm2, c0=xmm1, s0=xmm0, qp=xmm4, qn=xmm5, km=xmm8, t0=xmm10
+	NEXTQ_AVX512 qv=xmm6, qp=xmm4, qn=xmm5
+
+	vpaddd       xmm2, xmm2, xmm2 // current.sum <<= 1
+	vpaddd       xmm3, xmm3, xmm3 // current.carry <<= 1
+	QSEL2_AVX512 c1=xmm1, s1=xmm0, c0=xmm3, bp=xmm9, kp=xmm7, kn=xmm8, qp=xmm4, qn=xmm5
+	CSA_AVX512   c1=xmm1, s1=xmm0, c0=xmm3, s0=xmm2
+	QSEL1_AVX512 c1=xmm1, s1=xmm0, c0=xmm3, s0=xmm2, qp=xmm4, qn=xmm5, km=xmm8, t0=xmm10
+	NEXTQ_AVX512 qv=xmm6, qp=xmm4, qn=xmm5
+
+	dec          esi
+	jnz          0b
+
+	vpcmpgtd     xmm1, xmm3, xmm7
+	vpcmpgtd     xmm0, xmm8, xmm3
+	vpsubd       xmm0, xmm0, xmm1
+	vpaddd       xmm6, xmm6, xmm6
+	vpaddd       xmm6, xmm6, xmm0
+	vmovd        esi,  xmm6
+
+	mov          eax, ecx
+	xor          eax, edx
+	and          eax, 0x80000000
+
+	and          edx, 0x7f800000
+	jz           2f
+	and          ecx, 0x7f800000
+	jz           1f
+	sub          ecx, edx
+	add          ecx, 126 << 23
+
+	lea          edx, [rcx + (1 << 23)]
+	mov          edi, esi
+	shr          edi, 1
+	cmp          esi, 1 << 24
+	cmovb        edx, ecx
+	cmovb        edi, esi
+	test         edx, edx
+	jle          3f
+
+	or           eax, edx
+	and          edi, 0x7fffff
+	or           eax, edi
+
+1:
+	vmovd        xmm0, eax
+	vbroadcastss xmm0, xmm0
+	ret
+
+2: // Div 0
+	or    eax, 0x7fffffff
+	jmp   1b
+
+3: // Overflow / Underflow
+	mov   ecx, eax
+	or    ecx, 0x7fffffff
+	cmp   edx, -128 << 23
+	cmovl eax, ecx
+	jmp   1b
+
 .data
 .balign 64
 mask_ff000000:
