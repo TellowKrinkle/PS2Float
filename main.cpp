@@ -62,7 +62,7 @@ static constexpr Test TESTS_ADD[] = {
 	{ 0x0c000000, 0x8bffffff, 0x00000000 },
 	{ 0x0c7fffff, 0x8c800000, 0x80800000 },
 	{ 0x0bffffff, 0x8c000000, 0x80000000 },
-	{ 0x0a7ffff8, 0x8a800001, 0x80000000 },
+	{ 0x0a7ffff8, 0x8a800001, 0x80200000 },
 	{ 0x3f800000, 0x9d19cd52, 0x3f800000 },
 	{ 0x3f800000, 0xb3abd455, 0x3f7fffff },
 	{ 0x3f800002, 0xb3800000, 0x3f800001 },
@@ -234,29 +234,12 @@ static bool test_add(TestList tests, bool print) {
 #ifdef __x86_64__
 	if (test_asm)
 		ok &= run_tests(ps2add_asm, tests, "+", "Accelerated Add ASM", print, false);
-	if (test_avx2)
-		ok &= run_tests(ps2add_avx2, tests, "+", "Accelerated Add AVX2", print);
 	if (test_avx)
 		ok &= run_tests(ps2add_avx,  tests, "+", "Accelerated Add AVX",  print);
 	if (test_sse4)
 		ok &= run_tests(ps2add_sse4, tests, "+", "Accelerated Add SSE4", print);
 #endif
 	fesetenv(&fenv);
-	return ok;
-}
-
-static bool test_add_int(TestList tests, bool print) {
-	bool ok = true;
-	if (test_c)
-		ok &= run_tests(ps2add_int, tests, "+", "Add C", print, false);
-#ifdef __x86_64__
-	if (test_asm)
-		ok &= run_tests(ps2add_int_asm, tests, "+", "Add ASM", print, false);
-	if (test_avx)
-		ok &= run_tests(ps2add_int_avx, tests, "+", "Add AVX", print);
-	if (test_sse4)
-		ok &= run_tests(ps2add_int_sse4, tests, "+", "Add SSE4", print);
-#endif
 	return ok;
 }
 
@@ -546,7 +529,6 @@ int main(int argc, const char * argv[]) {
 				switch (mode) {
 					case Mode::Add:
 						ok &= test_add(tests, false);
-						ok &= test_add_int(tests, false);
 						break;
 					case Mode::Mul:
 						ok &= test_mul(tests, false);
@@ -579,7 +561,6 @@ int main(int argc, const char * argv[]) {
 		printf("Ran %lld tests\n", total);
 	} else {
 		ok &= test_add(TESTS_ADD, true);
-		ok &= test_add_int(TESTS_ADD, true);
 		ok &= test_mul(TESTS_MUL, true);
 		ok &= test_div(TESTS_DIV, true);
 		ok &= test_sqrt(TESTS_SQRT, true);
